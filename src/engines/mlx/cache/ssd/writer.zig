@@ -192,6 +192,12 @@ pub const Writer = struct {
             self.files_dropped += 1;
             return false;
         }
+        if (remaining_ms(ctx) <= 0) {
+            self.allocator.free(path);
+            self.blob_allocator.free(bytes);
+            self.files_dropped += 1;
+            return false;
+        }
         while (self.pending_bytes + self.inflight_bytes + bytes.len > self.permit_bytes and
             (self.queue.items.len > 0 or self.inflight_bytes > 0))
         {
@@ -861,4 +867,27 @@ test "kv_disk_writer: drainUntil lifts a pause and reports the queue landed" {
     try testing.expect(w.drainUntil(timeout));
     try testing.expectEqual(@as(u64, 1), w.filesWritten());
     _ = try tmp.dir.statFile(std.testing.io, "held.bin", .{});
+}
+
+test "kv_disk_writer: submitWithBudget rejects an expired deadline even when the queue has room" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+
+    var w = Writer.init(testing.allocator, std.testing.io);
+    try w.start();
+    defer w.deinit();
+
+    const Expired = struct {
+        fn remaining(_: ?*anyopaque) i64 {
+            return 0;
+        }
+    };
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/expired.bin", .{root});
+    const bytes = try testing.allocator.dupe(u8, "should-not-land");
+    try testing.expect(!w.submitWithBudget(path, bytes, null, &Expired.remaining));
+    w.drain();
+    try testing.expectEqual(@as(u64, 0), w.filesWritten());
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "expired.bin", .{}));
 }

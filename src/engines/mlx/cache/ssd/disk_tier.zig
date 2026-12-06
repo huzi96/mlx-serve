@@ -2329,13 +2329,22 @@ pub const DiskTier = struct {
         } else tokens;
         if (extend_idx == null or record.ptr == tokens.ptr) {
             const tpath = try std.fmt.allocPrint(self.allocator, "{s}/tokens.bin", .{dir_rel});
-            defer self.allocator.free(tpath);
-            const f = try std.Io.Dir.createFileAbsolute(self.io, tpath, .{});
-            defer f.close(self.io);
-            var wb: [8192]u8 = undefined;
-            var fw = f.writer(self.io, &wb);
-            try fw.interface.writeSliceEndian(u32, record, .little);
-            try fw.interface.flush();
+            if (self.writer) |w| {
+                const raw = self.blob_allocator.alloc(u8, record.len * 4) catch |err| {
+                    self.allocator.free(tpath);
+                    return err;
+                };
+                for (record, 0..) |tok, i| std.mem.writeInt(u32, raw[i * 4 ..][0..4], tok, .little);
+                try self.submitToWriter(w, tpath, raw);
+            } else {
+                defer self.allocator.free(tpath);
+                const f = try std.Io.Dir.createFileAbsolute(self.io, tpath, .{});
+                defer f.close(self.io);
+                var wb: [8192]u8 = undefined;
+                var fw = f.writer(self.io, &wb);
+                try fw.interface.writeSliceEndian(u32, record, .little);
+                try fw.interface.flush();
+            }
         }
 
         // `bytes` is what this entry created on disk: inherited (linked) chunks bill 0.
@@ -4105,7 +4114,9 @@ pub const DiskTier = struct {
             return null;
         };
         defer self.allocator.free(raw);
-        if (raw.len != n_tokens * 4) {
+        // Extensions only append tokens; if tokens.bin landed before a replacement meta.json was
+        // fenced at a deadline, keep the leading `n_tokens` matching the durable manifest.
+        if (raw.len < n_tokens * 4 or raw.len % 4 != 0) {
             self.allocator.free(chunk_bytes);
             return null;
         }
@@ -10376,4 +10387,57 @@ test "DiskTier chunk share: thinning a checkpoint the donor still links keeps th
         defer tier3.deinit();
         try testing.expectEqual(tier3.total_bytes, tier.total_bytes);
     }
+}
+
+test "DiskTier: an interrupted extension at deadline preserves the previously durable entry on reload" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var tokens: [720]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(500 + i);
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 720, 8, 0.0, .float32);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-ext-deadline", 0, 128);
+    tier.enableBackgroundWriter();
+    defer tier.deinit();
+
+    // Turn 1: persist 600 tokens durably.
+    cache.step = 600;
+    _ = try tier.appendCommit(cache.entries, 600, cache.config, tokens[0..600], false, null, s);
+    tier.drainWriter();
+    try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+
+    // Turn 2: extend to 720 tokens, but expire right before meta.json (after chunks + tokens.bin).
+    // Even if tokens.bin lands before meta.json is rejected/fenced, reload must keep the 600-token entry.
+    const Countdown = struct {
+        allow: u32,
+        fn remaining(raw: ?*anyopaque) i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.allow == 0) return 0;
+            self.allow -= 1;
+            return 1000;
+        }
+    };
+    // Extending 600 -> 720 with chunk_tokens=128 writes chunk 4, chunk 5, tokens.bin (3 submits), then meta.json (4th).
+    var cd: Countdown = .{ .allow = 3 };
+    tier.submit_deadline = .{ .ctx = &cd, .remaining_ms = &Countdown.remaining };
+    defer tier.submit_deadline = null;
+    try testing.expectError(
+        error.WriteDeadlineExceeded,
+        tier.appendCommit(cache.entries, 720, cache.config, tokens[0..720], false, null, s),
+    );
+    tier.drainWriter();
+
+    var reopened = try DiskTier.init(testing.allocator, io, base, "fp-ext-deadline", 0, 128);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(usize, 1), reopened.entries.items.len);
+    try testing.expectEqual(@as(usize, 600), reopened.entries.items[0].tokens.len);
+    try testing.expectEqualSlices(u32, tokens[0..600], reopened.entries.items[0].tokens);
 }

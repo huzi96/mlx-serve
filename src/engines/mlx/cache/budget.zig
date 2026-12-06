@@ -242,7 +242,7 @@ pub fn stagedHostBytes(sch: *Scheduler) u64 {
     var it = sch.registry.entries.valueIterator();
     while (it.next()) |entry_ptr| {
         const entry = entry_ptr.*;
-        if (entry.state != .ready) continue;
+        if (entry.state != .ready and entry.state != .evicting) continue;
         if (entry.prefix_cache) |hc| bytes +|= hc.stagedHostBytes();
     }
     return bytes;
@@ -409,6 +409,9 @@ test "staged host bytes include every ready model writer regardless of the curre
     sch.registry = reg;
     sch.io = testing.io;
     sch.hot_prefix_cache = b.prefix_cache;
+    try testing.expectEqual(@as(u64, 9), stagedHostBytes(&sch));
+    // Evicting models still hold their staged host buffers until unload finishes.
+    a.state = .evicting;
     try testing.expectEqual(@as(u64, 9), stagedHostBytes(&sch));
     a.state = .unloaded;
     try testing.expectEqual(@as(u64, 6), stagedHostBytes(&sch));
