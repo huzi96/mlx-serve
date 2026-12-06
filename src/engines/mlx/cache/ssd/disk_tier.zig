@@ -953,9 +953,15 @@ pub const DiskTier = struct {
     }
 
     fn diskLruCandidate(self: *const DiskTier) ?usize {
+        return self.diskLruCandidateExcluding(null, null);
+    }
+
+    fn diskLruCandidateExcluding(self: *const DiskTier, skip_a: ?u64, skip_b: ?u64) ?usize {
         var best: ?usize = null;
         for (self.entries.items, 0..) |*e, i| {
             if (e.kind == .module and e.module.?.state != .committed) continue;
+            if (skip_a) |a| if (e.id == a) continue;
+            if (skip_b) |b| if (e.id == b) continue;
             if (best == null or e.last_used < self.entries.items[best.?].last_used) best = i;
         }
         return best;
@@ -2427,7 +2433,14 @@ pub const DiskTier = struct {
             if (self.writer == null) if (superseded_ring_id) |sid| if (self.indexOfId(sid)) |idx| self.removeAt(idx);
         }
         self.bytes_persisted += written_bytes;
-        self.gcToBudget();
+        // While a replacement sliding-ring manifest is still queued in the background writer,
+        // never evict the previous durable ring entry (or the replacement itself) on byte budget:
+        // if an unload deadline fences the queued manifest, the old entry must still be intact.
+        if (self.writer != null and superseded_ring_id != null) {
+            self.gcToBudgetProtecting(superseded_ring_id, new_entry.id);
+        } else {
+            self.gcToBudget();
+        }
 
         const wrote_mb = @as(f64, @floatFromInt(written_bytes)) / (1024.0 * 1024.0);
         const ms: u64 = sw.read() / std.time.ns_per_ms;
@@ -3795,9 +3808,13 @@ pub const DiskTier = struct {
     }
 
     fn gcToBudget(self: *DiskTier) void {
+        self.gcToBudgetProtecting(null, null);
+    }
+
+    fn gcToBudgetProtecting(self: *DiskTier, skip_a: ?u64, skip_b: ?u64) void {
         if (self.max_bytes == 0) return;
         while (self.total_bytes > self.max_bytes) {
-            const lru_idx = self.diskLruCandidate() orelse return;
+            const lru_idx = self.diskLruCandidateExcluding(skip_a, skip_b) orelse return;
             if (self.entries.items.len == 1 and self.entries.items[lru_idx].kind == .kv) return;
             const mb = @as(f64, @floatFromInt(self.entries.items[lru_idx].bytes)) / (1024.0 * 1024.0);
             log.info("  [disk-cache] evicted LRU entry (byte budget; {d:.1} MB)\n", .{mb});
@@ -10522,6 +10539,58 @@ test "DiskTier: an interrupted sliding-ring extension preserves the previous par
     try testing.expectEqual(@as(u64, 7), tier.writer.?.filesWritten() - before_ext);
 
     var reopened = try DiskTier.init(testing.allocator, io, base, "fp-ring-ext-deadline", 0, 128);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(usize, 1), reopened.entries.items.len);
+    try testing.expectEqual(@as(u32, 600), reopened.entries.items[0].kv_len);
+    var restored_kv = try KVCache.init(testing.allocator, 2);
+    defer restored_kv.deinit();
+    try testing.expectEqual(@as(u32, 600), try reopened.restoreInto(&restored_kv, 0, s));
+}
+
+test "DiskTier: tight byte budget keeps previous durable sliding-ring entry when queued replacement manifest is fenced" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var tokens: [700]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(1100 + i);
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+
+    const ring: TestRing = .{ .layer = 1, .window = 8, .keep = 24 };
+    try fillCacheSpan(&cache, s, 2, 0, 600, 8, 0.0, .float32, ring);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-ring-tight-cap", 0, 128);
+    tier.enableBackgroundWriter();
+    defer tier.deinit();
+    _ = try tier.appendCommit(cache.entries, 600, cache.config, tokens[0..600], false, null, s);
+    tier.drainWriter();
+    try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+    const old_bytes = tier.entries.items[0].bytes;
+    // Budget fits either the 600-token entry or the 700-token replacement alone, never both.
+    tier.max_bytes = old_bytes + (old_bytes / 2);
+
+    // Advance ring past chunk 4, pause writer so replacement meta.json stays queued during gcToBudget(),
+    // then expire drainWriterUntil so the queued replacement manifest is fenced.
+    try fillCacheSpan(&cache, s, 2, 600, 700, 8, 0.0, .float32, ring);
+    try testing.expectEqual(@as(usize, 640), cache.entries[1].base);
+    tier.writer.?.setPaused(true);
+    defer tier.writer.?.setPaused(false);
+    _ = try tier.appendCommit(cache.entries, 700, cache.config, tokens[0..700], false, null, s);
+    const ExpiredClock = struct {
+        pub fn nowMs(_: @This()) i64 {
+            return 1000;
+        }
+    };
+    try testing.expect(tier.drainWriterUntil(ExpiredClock{}, 500, .unload) > 0);
+    tier.writer.?.setPaused(false);
+    tier.drainWriter();
+
+    var reopened = try DiskTier.init(testing.allocator, io, base, "fp-ring-tight-cap", 0, 128);
     defer reopened.deinit();
     try testing.expectEqual(@as(usize, 1), reopened.entries.items.len);
     try testing.expectEqual(@as(u32, 600), reopened.entries.items[0].kv_len);
