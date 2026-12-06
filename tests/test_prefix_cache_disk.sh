@@ -8,7 +8,8 @@
 # `media: item 0 at row N` within one chunk, RAM-first and SSD-only; another image in that slot stops at or before the
 # row. [10] idle flush (IDLE_FLUSH_MODEL, a qwen3_5): two ~24k sessions both land `e<N> complete on disk` before the
 # stop and restore after it. [11] SIGTERM twice mid-prefill: one `[disk-cache] shutdown persist:` summary, exit before
-# the KILL, both sessions restore; at --shutdown-persist-secs 1 no half-written entry.
+# the KILL, both sessions restore; at --shutdown-persist-secs 1 no half-written entry. [12] immediate POST
+# /v1/unload-model inside the 60 s quiet window flushes `[disk-cache] unload persist` and restores from SSD on reload.
 #
 #   ./tests/test_prefix_cache_disk.sh [/path/to/model] [port]
 #
@@ -34,6 +35,7 @@ if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_prefix_cache_disk: $MODEL not found."
     exit 0
 fi
+BASE_MODEL="$MODEL"
 BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/mlx-serve}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build first."
@@ -620,6 +622,43 @@ else
     shutdown_arm "default deadline" 45 60 restore
     shutdown_arm "1 s deadline" 1 15 scan
 fi
+
+echo
+echo "== 12. Immediate POST /v1/unload-model inside the 60s quiet window persists to SSD and restores =="
+MODEL="$BASE_MODEL"
+SCRATCH_HOME=$(mktemp -d "$HOME/claude-tmp/prefix-disk-unload.XXXXXX")
+KV_DIR="$SCRATCH_HOME/.mlx-serve/kv-cache"
+if start_server; then
+    UNLOAD_OUT1=$(fire_long)
+    UNLOAD_TEXT1="${UNLOAD_OUT1#*|}"
+    curl -fsS "$BASE/v1/unload-model" -H 'Content-Type: application/json' -d '{"model":"mlx-serve"}' > /dev/null
+    if grep -q '\[disk-cache\] unload persist' "$LOGFILE"; then
+        echo -e "${GREEN}PASS${NC} unload persist summary logged before model unload"
+    else
+        echo -e "${RED}FAIL${NC} no '[disk-cache] unload persist' logged on immediate unload"
+        tail -30 "$LOGFILE"; FAIL=1
+    fi
+    jq -nc --arg model "$MODEL" '{model:$model}' |
+        curl -fsS "$BASE/v1/load-model" -H 'Content-Type: application/json' --data-binary @- > /dev/null
+    UNLOAD_OUT2=$(fire_long)
+    UNLOAD_TEXT2="${UNLOAD_OUT2#*|}"
+    if grep -qE '\[disk-cache\] restored .* tokens from SSD|\[hot-cache\] module restored source=disk' "$LOGFILE"; then
+        echo -e "${GREEN}PASS${NC} reloaded model restored prefix from SSD"
+    else
+        echo -e "${RED}FAIL${NC} reloaded model did not restore from SSD"
+        tail -30 "$LOGFILE"; FAIL=1
+    fi
+    if [ "$UNLOAD_TEXT1" = "$UNLOAD_TEXT2" ]; then
+        echo -e "${GREEN}PASS${NC} unload-reloaded output matches cold output byte-for-byte"
+    else
+        echo -e "${RED}FAIL${NC} unload-reloaded output diverged"
+        FAIL=1
+    fi
+    stop_server
+else
+    echo -e "${RED}FAIL${NC} unload-persist server failed to start"; FAIL=1
+fi
+rm -rf "$SCRATCH_HOME"
 
 echo
 if [ "$FAIL" = "0" ]; then

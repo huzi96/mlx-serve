@@ -355,6 +355,7 @@ fn joinDeadlineMs(flush_deadline_ms: i64, now_ms: i64) i64 {
 
 test "scheduler: shutdown waits for the inference thread past the flush deadline, then a grace" {
     try std.testing.expectEqual(@as(i64, 1_000 + JOIN_GRACE_MS), joinDeadlineMs(0, 1_000));
+    try std.testing.expectEqual(@as(i64, 1_000 + JOIN_GRACE_MS), joinDeadlineMs(-1, 1_000));
     try std.testing.expectEqual(@as(i64, 46_000 + JOIN_GRACE_MS), joinDeadlineMs(46_000, 1_000));
     try std.testing.expectEqual(@as(i64, 90_000 + JOIN_GRACE_MS), joinDeadlineMs(46_000, 90_000));
 }

@@ -9,8 +9,10 @@ const LoadedModel = model_registry_mod.LoadedModel;
 
 const aneWanted = @import("../../../host/engines/served.zig").aneWanted;
 const engines_load = @import("engine_load.zig");
+const budget_mod = @import("../cache/budget.zig");
+const drainSideQueues = @import("loop.zig").drainSideQueues;
 const moveHotCacheViewOff = scheduler_mod.moveHotCacheViewOff;
-const persistForUnload = @import("../cache/budget.zig").persistForUnload;
+const persistForUnload = budget_mod.persistForUnload;
 const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
 const doLoadOnInferenceThread = @import("../load.zig").doLoadOnInferenceThread;
 const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").loadErrorName;
@@ -43,6 +45,11 @@ pub fn logWiredPolicy(r: mlx.WiredPolicyResult) void {
 
 /// Free `victims` (each marked `.evicting`, nobody holding it) on this thread.
 fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
+    if (victims.len == 0) return;
+    // Drain any decode-cancelled slots still in cleanup_queue before persisting or freeing
+    // each victim's prefix cache (they may still hold checkouts or uncommitted turns).
+    while (drainSideQueues(sch)) {}
+    const unload_deadline_ms = io_util.nowMsMonotonic(sch.io) + budget_mod.UNLOAD_PERSIST_MS;
     for (victims) |victim| {
         const victim_bytes = victim.bytes_resident; // unloadResident zeroes it
         log.info("[registry] evicting model id={s} ({d:.2} GB resident)\n", .{
@@ -51,7 +58,7 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
         });
         moveHotCacheViewOff(sch, victim);
         warm_requests.forget(sch, victim);
-        persistForUnload(sch, victim);
+        persistForUnload(sch, victim, unload_deadline_ms);
         victim.unloadResident();
         sch.registry.mutex.lockUncancelable(sch.io);
         sch.registry.accountEvictedLocked(victim_bytes);
@@ -207,9 +214,10 @@ pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
         entry.id,
         @as(f64, @floatFromInt(bytes)) / 1_073_741_824.0,
     });
+    while (drainSideQueues(sch)) {}
     moveHotCacheViewOff(sch, entry);
     warm_requests.forget(sch, entry);
-    persistForUnload(sch, entry);
+    persistForUnload(sch, entry, io_util.nowMsMonotonic(sch.io) + budget_mod.UNLOAD_PERSIST_MS);
     entry.unloadResident();
     // unloadResident freed the arrays into MLX's allocator cache — clear it
     // so the unload actually returns the memory to the OS (the whole point
@@ -268,4 +276,132 @@ test "a load the GPU timed out or ran out of memory on fails for that reason, no
     try std.testing.expect(!failureRetries(loadErrorName(loadFailureCause(error.PluginLoadFailed, false))));
     _ = mlx.takeError(&buf);
     try std.testing.expectEqual(error.PluginLoadFailed, loadFailureCause(error.PluginLoadFailed, false));
+}
+
+test "unloadEntry persists a quiet-window SSD entry before freeing the model, and skips when shutdown-persist-secs is 0" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const prefix_cache_mod = @import("../cache/prefix_cache.zig");
+    const disk_tier = @import("../cache/ssd/disk_tier.zig");
+    const transformer_mod = @import("../transformer.zig");
+    const KVCache = transformer_mod.KVCache;
+    const s = mlx.gpuStream();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const base = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(100 + i);
+    var src_kv = try KVCache.init(testing.allocator, 2);
+    defer src_kv.deinit();
+    const shape = [_]c_int{ 1, 2, 600, 4 };
+    for (0..2) |li| {
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        var v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v);
+        _ = mlx.mlx_ones(&k, &shape, 4, .float32, s);
+        _ = mlx.mlx_ones(&v, &shape, 4, .float32, s);
+        _ = mlx.mlx_array_eval(k);
+        _ = mlx.mlx_array_eval(v);
+        var view = try src_kv.update(@intCast(li), k, v, s, 1024);
+        view.deinit();
+    }
+    src_kv.step = 600;
+
+    // Arm 1: normal unload inside the 60 s quiet window persists to SSD before freeing RAM.
+    // Arm 2: shutdown_deadline_ms == -1 (--shutdown-persist-secs 0) skips the flush.
+    for ([_]struct { fp: []const u8, sd: i64, expect_on_disk: bool }{
+        .{ .fp = "fp-unload-entry-normal", .sd = 0, .expect_on_disk = true },
+        .{ .fp = "fp-unload-entry-sd0", .sd = -1, .expect_on_disk = false },
+    }) |arm| {
+        const reg = try model_registry_mod.ModelRegistry.init(testing.allocator, io, null, 4, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStub("m", "/m", 1);
+        entry.state = .evicting;
+
+        const hc = try testing.allocator.create(prefix_cache_mod.HotPrefixCache);
+        hc.* = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        hc.native_quiet_ms = 60_000;
+        hc.disk = try disk_tier.DiskTier.init(testing.allocator, io, base, arm.fp, 0, 128);
+        hc.disk.?.enableBackgroundWriter();
+        _ = try hc.commit(&src_kv, &tokens, false);
+        try testing.expectEqual(prefix_cache_mod.FlushResult.quiet, hc.flushOwedSlice(s));
+        entry.prefix_cache = hc;
+
+        const xfm = try testing.allocator.create(transformer_mod.Transformer);
+        xfm.* = .{
+            .config = .{},
+            .cache = try KVCache.init(testing.allocator, 0),
+            .s = mlx.gpuStream(),
+            .allocator = testing.allocator,
+            .emb_w = .{ .ctx = null },
+            .emb_s = .{ .ctx = null },
+            .emb_b = .{ .ctx = null },
+            .emb_scale = null,
+            .lm_head_w = .{ .ctx = null },
+            .lm_head_s = .{ .ctx = null },
+            .lm_head_b = .{ .ctx = null },
+            .owns_lm_head = false,
+            .gelu_coeff = null,
+            .gelu_inner = null,
+            .half = mlx.mlx_array_new(),
+            .one = mlx.mlx_array_new(),
+            .three = null,
+            .moe_layers = null,
+            .ssm_entries = null,
+            .moe_seq_offset = 0,
+            .prompt_cache = null,
+        };
+        entry.transformer = xfm;
+
+        var sch: Scheduler = undefined;
+        sch.allocator = testing.allocator;
+        sch.io = io;
+        sch.registry = reg;
+        sch.current_model = entry;
+        sch.xfm = xfm;
+        sch.weights = null;
+        sch.vision_encoder = null;
+        sch.drafter = null;
+        sch.dflash = null;
+        sch.hot_prefix_cache = hc;
+        sch.queue_mu = .init;
+        sch.cleanup_queue = .empty;
+        sch.vision_queue = .empty;
+        sch.embed_queue = .empty;
+        sch.cache_export_queue = .empty;
+        sch.cache_import_queue = .empty;
+        sch.warm_queue = .empty;
+        sch.decoding = .empty;
+        sch.pending = .empty;
+        sch.metrics = null;
+        sch.resident_hot_cache_bytes = .init(0);
+        sch.hot_cache_parked_bytes = .init(0);
+        sch.hot_cache_checked_out_bytes = .init(0);
+        sch.hot_cache_evicted_billed_bytes = .init(0);
+        sch.hot_cache_evicted_live_bytes = .init(0);
+        sch.reclaimable_hot_cache_bytes = .init(0);
+        sch.resident_live_kv_bytes = .init(0);
+        sch.hot_cache_digests = &.{};
+        sch.digest_mu = .init;
+        sch.digest_residency = 0;
+        sch.shutdown_deadline_ms = .init(arm.sd);
+
+        unloadEntry(&sch, entry);
+        try testing.expect(entry.prefix_cache == null);
+        try testing.expect(entry.transformer == null);
+        try testing.expectEqual(@as(@TypeOf(entry.state), .unloaded), entry.state);
+
+        var reopened = try disk_tier.DiskTier.init(testing.allocator, io, base, arm.fp, 0, 128);
+        defer reopened.deinit();
+        if (arm.expect_on_disk) {
+            try testing.expectEqual(@as(usize, 1), reopened.entries.items.len);
+        } else {
+            try testing.expectEqual(@as(usize, 0), reopened.entries.items.len);
+        }
+    }
 }

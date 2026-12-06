@@ -762,8 +762,8 @@ pub fn serve(
 /// Arm the shutdown flush's deadline `secs` after the first call; a later call (a second
 /// SIGTERM) never moves it. 0 seconds leaves it unarmed, which turns the flush off.
 pub fn armShutdownDeadline(slot: *std.atomic.Value(i64), now_ms: i64, secs: u32) void {
-    if (secs == 0) return;
-    _ = slot.cmpxchgStrong(0, now_ms + @as(i64, secs) * 1000, .acq_rel, .acquire);
+    const val: i64 = if (secs == 0) -1 else now_ms + @as(i64, secs) * 1000;
+    _ = slot.cmpxchgStrong(0, val, .acq_rel, .acquire);
 }
 
 /// Poll interval for the idle-eviction sweep, given the configured window.
@@ -1010,7 +1010,9 @@ test "armShutdownDeadline: the first SIGTERM sets the deadline and a second neve
     try testing.expectEqual(@as(i64, 50_000), slot.load(.acquire));
     var off = std.atomic.Value(i64).init(0);
     armShutdownDeadline(&off, 5_000, 0);
-    try testing.expectEqual(@as(i64, 0), off.load(.acquire));
+    try testing.expectEqual(@as(i64, -1), off.load(.acquire));
+    armShutdownDeadline(&off, 9_000, 45);
+    try testing.expectEqual(@as(i64, -1), off.load(.acquire));
 }
 
 test "idleEvictTickMs: sweeps well inside the window without spinning" {

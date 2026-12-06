@@ -495,6 +495,7 @@ pub const DiskTier = struct {
     chunks_loaded_last: u32 = 0,
     module_context: ?module_record.Context = null,
     module_export_losses_total: u64 = 0,
+    last_module_cancel: ?ModuleCancellation = null,
     pending_module: ?PendingModuleFile = null,
     module_materialization_bytes: u64 = 0,
 
@@ -842,6 +843,7 @@ pub const DiskTier = struct {
 
     pub fn cancelModule(self: *DiskTier, id: u64, reason: ModuleCancellation) void {
         const idx = self.moduleIndex(id) orelse return;
+        self.last_module_cancel = reason;
         // A newer state of the same conversation takes its place: nothing a restart could use is lost.
         if (reason == .superseded) self.entries.items[idx].module.?.loss_counted = true;
         self.retireModuleEntry(&self.entries.items[idx], .cancelled, @tagName(reason));
@@ -1116,14 +1118,25 @@ pub const DiskTier = struct {
         if (self.writer) |w| w.drain();
     }
 
-    /// `drainWriter` bounded by `deadline_ms` on `clock` (any type with `nowMs() i64`). At the
-    /// deadline whatever is still queued is fenced, so neither this call nor `deinit` writes it;
-    /// each entry keeps its last landed manifest. Returns the bytes dropped.
-    pub fn drainWriterUntil(self: *DiskTier, clock: anytype, deadline_ms: i64) u64 {
+    /// `drainWriter` bounded by `deadline` (an `i64` or any type with `deadlineMs() i64`) on
+    /// `clock` (any type with `nowMs() i64`). At the deadline whatever is still queued is fenced,
+    /// so neither this call nor `deinit` writes it; each entry keeps its last landed manifest.
+    /// Returns the bytes dropped.
+    pub fn drainWriterUntil(
+        self: *DiskTier,
+        clock: anytype,
+        deadline: anytype,
+        cancel_reason: ModuleCancellation,
+    ) u64 {
         const w = self.writer orelse return 0;
         while (true) {
-            const left_ms = deadline_ms - clock.nowMs();
-            if (left_ms <= 0) break;
+            const now = clock.nowMs();
+            const dm = if (@TypeOf(deadline) == i64 or @TypeOf(deadline) == comptime_int)
+                @as(i64, deadline)
+            else
+                deadline.deadlineMs();
+            if (now >= dm) break;
+            const left_ms = dm - now;
             // Short waits, so the deadline is read on the caller's clock.
             const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@min(left_ms, 50)), .clock = .boot } };
             if (w.drainUntil(wait)) return 0;
@@ -1133,7 +1146,7 @@ pub const DiskTier = struct {
             for (self.entries.items) |*e| {
                 if (e.kind == .module) {
                     const state = e.module.?.state;
-                    if (state != .committed) self.cancelModule(e.id, .shutdown_expiry);
+                    if (state != .committed) self.cancelModule(e.id, cancel_reason);
                     continue;
                 }
                 const pre = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, e.id }) catch continue;
@@ -7889,7 +7902,7 @@ test "DiskTier: the shutdown drain fences what is still queued at its deadline, 
         try testing.expect(tier.writer != null);
         tier.writer.?.setPaused(true);
         _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
-        try testing.expect(tier.drainWriterUntil(PastClock{}, 1_000) > 0);
+        try testing.expect(tier.drainWriterUntil(PastClock{}, 1_000, .shutdown_expiry) > 0);
     }
     var rescanned = try DiskTier.init(testing.allocator, io, base, "fp-deadline", 0, 128);
     defer rescanned.deinit();

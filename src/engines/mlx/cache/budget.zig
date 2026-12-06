@@ -310,7 +310,7 @@ fn diskCaches(sch: *Scheduler, out: []prefix_cache_mod.FlushTarget, owed_only: b
 /// stopped: what the idle flush has not landed, until the deadline `serve` armed. Off when unarmed.
 pub fn persistAtShutdown(sch: *Scheduler) void {
     const deadline_ms = sch.shutdown_deadline_ms.load(.acquire);
-    if (deadline_ms == 0) return;
+    if (deadline_ms <= 0) return;
     // A slot cancelled as `shutdown` flipped can still sit in the cleanup queue: commit it and
     // return its checkout, or its session reads as checked out.
     _ = drainSideQueues(sch);
@@ -337,16 +337,18 @@ pub const UNLOAD_PERSIST_MS: i64 = 45_000;
 
 /// Flush `entry`'s owed prefix-cache entries to its SSD tier before `unloadResident()` frees RAM,
 /// so idle eviction / model switches shorter than the 60 s quiet window still preserve warm reuse.
+/// Re-reads `sch.shutdown_deadline_ms` dynamically so a mid-unload SIGTERM cuts off promptly.
 /// Inference thread only.
-pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel) void {
+pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel, unload_deadline_ms: i64) void {
     const hc = entry.prefix_cache orelse return;
     if (hc.disk == null or !hc.diskOwed()) return;
     const xf = entry.transformer orelse return;
-    var deadline_ms = io_util.nowMsMonotonic(sch.io) + UNLOAD_PERSIST_MS;
-    const shutdown_deadline = sch.shutdown_deadline_ms.load(.acquire);
-    if (shutdown_deadline > 0) deadline_ms = @min(deadline_ms, shutdown_deadline);
+    const deadline: prefix_cache_mod.UnloadDeadline = .{
+        .unload_deadline_ms = unload_deadline_ms,
+        .shutdown_deadline = &sch.shutdown_deadline_ms,
+    };
     const sw = io_util.Stopwatch.init(sch.io);
-    const t = prefix_cache_mod.unloadPersist(hc, xf.s, io_util.MonotonicClock{ .io = sch.io }, deadline_ms);
+    const t = prefix_cache_mod.unloadPersist(hc, xf.s, io_util.MonotonicClock{ .io = sch.io }, deadline);
     const mb = 1024.0 * 1024.0;
     log.info("[disk-cache] unload persist (id={s}): {d} written ({d:.1} MB), {d} left (deadline), {d} left (store declined), {d} failures, {d:.1} MB dropped at the deadline, {d:.1} s\n", .{
         entry.id,

@@ -580,6 +580,27 @@ pub const ShutdownTally = struct {
 /// One resident model's hot cache and its stream: what a disk flush runs on.
 pub const FlushTarget = struct { hc: *HotPrefixCache, s: mlx.mlx_stream };
 
+/// Dynamic deadline for model-unload persistence: tracks `unload_deadline_ms` and yields
+/// immediately if SIGTERM arms a tighter `shutdown_deadline` (`< 0` = `--shutdown-persist-secs 0`).
+pub const UnloadDeadline = struct {
+    unload_deadline_ms: i64,
+    shutdown_deadline: *const std.atomic.Value(i64),
+
+    pub fn deadlineMs(self: UnloadDeadline) i64 {
+        const sd = self.shutdown_deadline.load(.acquire);
+        if (sd < 0) return -1;
+        if (sd > 0) return @min(self.unload_deadline_ms, sd);
+        return self.unload_deadline_ms;
+    }
+};
+
+fn readDeadline(deadline: anytype) i64 {
+    return if (@TypeOf(deadline) == i64 or @TypeOf(deadline) == comptime_int)
+        @as(i64, deadline)
+    else
+        deadline.deadlineMs();
+}
+
 /// SIGTERM: finish what the idle flush has not landed, oldest owed first, one slice per model in
 /// turn, then let the staged writes land, all before `deadline_ms` on `clock` (`nowMs() i64`).
 /// A slice that the longest one so far says would overrun the deadline is not started.
@@ -590,16 +611,17 @@ pub fn shutdownPersist(targets: []const FlushTarget, clock: anytype, deadline_ms
 
 /// Model unload / eviction: flush owed entries to the SSD tier before freeing the model's RAM
 /// cache, bypassing the quiet window so short idle-eviction timeouts still preserve warm reuse.
+/// `deadline` may be an `i64` or any type with `deadlineMs() i64` (e.g. `UnloadDeadline`).
 /// Inference thread only.
-pub fn unloadPersist(hc: *HotPrefixCache, s: mlx.mlx_stream, clock: anytype, deadline_ms: i64) ShutdownTally {
+pub fn unloadPersist(hc: *HotPrefixCache, s: mlx.mlx_stream, clock: anytype, deadline: anytype) ShutdownTally {
     if (!hc.diskOwed()) return .{};
-    return persistTargets(&.{.{ .hc = hc, .s = s }}, clock, deadline_ms, .unload);
+    return persistTargets(&.{.{ .hc = hc, .s = s }}, clock, deadline, .unload);
 }
 
 fn persistTargets(
     targets: []const FlushTarget,
     clock: anytype,
-    deadline_ms: i64,
+    deadline: anytype,
     cancel_reason: kv_disk_cache.DiskTier.ModuleCancellation,
 ) ShutdownTally {
     var t: ShutdownTally = .{};
@@ -619,13 +641,14 @@ fn persistTargets(
         for (targets) |x| {
             if (!x.hc.diskOwed()) continue;
             const start = clock.nowMs();
-            if (start >= deadline_ms or start + longest > deadline_ms) {
+            const dm = readDeadline(deadline);
+            if (start >= dm or start + longest > dm) {
                 cut = true;
                 break;
             }
             const r = x.hc.shutdownSlice(x.s, &t);
             longest = @max(longest, clock.nowMs() - start);
-            if (r == .busy) shutdownWaitForWriter(x.hc, clock, deadline_ms);
+            if (r == .busy) shutdownWaitForWriter(x.hc, clock, deadline);
             sliced = true;
         }
         if (!sliced) break;
@@ -639,7 +662,7 @@ fn persistTargets(
         const committed = x.hc.moduleCommittedCount();
         if (cut) t.left_deadline += x.hc.owedKvCount();
         t.checked_out += x.hc.checkedOutOwed();
-        t.dropped_bytes += d.drainWriterUntil(clock, deadline_ms);
+        t.dropped_bytes += d.drainWriterUntil(clock, deadline, cancel_reason);
         d.pollModuleWrites();
         x.hc.persistDurableTips();
         modules_after += x.hc.moduleCommittedCount();
@@ -652,9 +675,11 @@ fn persistTargets(
     return t;
 }
 
-fn shutdownWaitForWriter(hc: *HotPrefixCache, clock: anytype, deadline_ms: i64) void {
-    const left = deadline_ms - clock.nowMs();
-    if (left <= 0) return;
+fn shutdownWaitForWriter(hc: *HotPrefixCache, clock: anytype, deadline: anytype) void {
+    const now = clock.nowMs();
+    const dm = readDeadline(deadline);
+    if (now >= dm) return;
+    const left = dm - now;
     const d = if (hc.disk) |*dd| dd else return;
     const w = d.writer orelse return;
     _ = w.drainUntil(.{ .duration = .{ .raw = .fromMilliseconds(@min(left, 1)), .clock = .boot } });
@@ -15171,4 +15196,65 @@ test "HotPrefixCache: unloadPersist flushes a quiet-window native entry to SSD s
     var reopened = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-unload-native", 0, 128);
     defer reopened.deinit();
     for (&toks) |*k| try testing.expect(testWholeOnDisk(&reopened, &cache, k));
+}
+
+test "HotPrefixCache module: unloadPersist expiry cancels queued writer bytes as .unload, not .shutdown_expiry" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const ids = ModuleDiskTest.ids(11);
+
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    hc.module_quiet_ms = 60_000;
+    // Pause the background writer so submitted module blobs remain queued when the unload deadline hits.
+    hc.disk.?.writer.?.setPaused(true);
+    defer hc.disk.?.writer.?.setPaused(false);
+    var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+    _ = try snap.putSession(&hc, binding, &.{}, 11);
+
+    // Step 1 submits the module write to the paused writer; step 2 hits the deadline and enters drainWriterUntil.
+    var now: i64 = 0;
+    const t = unloadPersist(&hc, cpu, TestStepClock{ .now = &now, .step = 10 }, 15);
+    try testing.expect(t.dropped_bytes > 0);
+    try testing.expectEqual(@as(u32, 0), hc.moduleCommittedCount());
+    try testing.expectEqual(@as(?kv_disk_cache.DiskTier.ModuleCancellation, .unload), hc.disk.?.last_module_cancel);
+}
+
+test "HotPrefixCache: UnloadDeadline observes mid-unload SIGTERM and --shutdown-persist-secs 0" {
+    var sd = std.atomic.Value(i64).init(0);
+    const dl: UnloadDeadline = .{ .unload_deadline_ms = 50_000, .shutdown_deadline = &sd };
+    try testing.expectEqual(@as(i64, 50_000), dl.deadlineMs());
+    sd.store(80_000, .release);
+    try testing.expectEqual(@as(i64, 50_000), dl.deadlineMs());
+    sd.store(12_000, .release);
+    try testing.expectEqual(@as(i64, 12_000), dl.deadlineMs());
+    sd.store(-1, .release);
+    try testing.expectEqual(@as(i64, -1), dl.deadlineMs());
+
+    // With --shutdown-persist-secs 0 (-1), unloadPersist cuts off immediately without writing.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const ids = ModuleDiskTest.ids(19);
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    hc.module_quiet_ms = 60_000;
+    var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+    _ = try snap.putSession(&hc, binding, &.{}, 19);
+
+    var now: i64 = 0;
+    const t = unloadPersist(&hc, cpu, TestStepClock{ .now = &now, .step = 0 }, dl);
+    try testing.expectEqual(@as(u32, 0), t.written);
+    try testing.expectEqual(@as(u32, 0), hc.moduleCommittedCount());
 }
