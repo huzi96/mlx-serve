@@ -241,6 +241,10 @@ pub const IndexEntry = struct {
     media: []MediaSpan = &.{},
     /// v11: the sliding-ring layers of the entry (`KVCacheEntry.keep` > 0 at commit).
     ring: ?RingMeta = null,
+    /// When a sliding-ring advance writes a fresh replacement entry while the background writer
+    /// is armed, keep this durable entry protected from byte-budget GC until the replacement's
+    /// queued files have landed.
+    replaced_by: ?u64 = null,
     /// In-process LRU stamp; seeded from meta.json mtime order at scan.
     last_used: u64,
 };
@@ -953,15 +957,24 @@ pub const DiskTier = struct {
     }
 
     fn diskLruCandidate(self: *const DiskTier) ?usize {
-        return self.diskLruCandidateExcluding(null, null);
+        return self.diskLruCandidateExcluding(null);
     }
 
-    fn diskLruCandidateExcluding(self: *const DiskTier, skip_a: ?u64, skip_b: ?u64) ?usize {
+    fn isPendingReplacement(self: *const DiskTier, id: u64) bool {
+        if (!self.entryWritesPending(id)) return false;
+        for (self.entries.items) |*e| {
+            if (e.replaced_by == id) return true;
+        }
+        return false;
+    }
+
+    fn diskLruCandidateExcluding(self: *const DiskTier, skip_id: ?u64) ?usize {
         var best: ?usize = null;
         for (self.entries.items, 0..) |*e, i| {
             if (e.kind == .module and e.module.?.state != .committed) continue;
-            if (skip_a) |a| if (e.id == a) continue;
-            if (skip_b) |b| if (e.id == b) continue;
+            if (skip_id) |s| if (e.id == s) continue;
+            if (e.replaced_by) |rep_id| if (self.entryWritesPending(rep_id)) continue;
+            if (self.isPendingReplacement(e.id)) continue;
             if (best == null or e.last_used < self.entries.items[best.?].last_used) best = i;
         }
         return best;
@@ -1195,7 +1208,7 @@ pub const DiskTier = struct {
 
     /// Non-blocking: does entry `id` still have files staged or in flight? An unarmed tier
     /// answers false (its writes were synchronous).
-    pub fn entryWritesPending(self: *DiskTier, id: u64) bool {
+    pub fn entryWritesPending(self: *const DiskTier, id: u64) bool {
         const w = self.writer orelse return false;
         if (self.moduleIndex(id)) |idx| return w.pendingPrefix(self.entries.items[idx].module.?.directory);
         const pre = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, id }) catch return true;
@@ -2430,17 +2443,13 @@ pub const DiskTier = struct {
             try self.entries.append(self.allocator, new_entry);
             self.total_bytes += new_entry.bytes;
             // On the sync path meta.json is already durable on disk, so retire the superseded ring entry.
-            if (self.writer == null) if (superseded_ring_id) |sid| if (self.indexOfId(sid)) |idx| self.removeAt(idx);
+            // On the async writer path, protect it from byte-budget GC until the replacement lands.
+            if (superseded_ring_id) |sid| if (self.indexOfId(sid)) |idx| {
+                if (self.writer == null) self.removeAt(idx) else self.entries.items[idx].replaced_by = new_entry.id;
+            };
         }
         self.bytes_persisted += written_bytes;
-        // While a replacement sliding-ring manifest is still queued in the background writer,
-        // never evict the previous durable ring entry (or the replacement itself) on byte budget:
-        // if an unload deadline fences the queued manifest, the old entry must still be intact.
-        if (self.writer != null and superseded_ring_id != null) {
-            self.gcToBudgetProtecting(superseded_ring_id, new_entry.id);
-        } else {
-            self.gcToBudget();
-        }
+        self.gcToBudgetProtecting(if (self.writer != null and superseded_ring_id != null) new_entry.id else null);
 
         const wrote_mb = @as(f64, @floatFromInt(written_bytes)) / (1024.0 * 1024.0);
         const ms: u64 = sw.read() / std.time.ns_per_ms;
@@ -3808,13 +3817,13 @@ pub const DiskTier = struct {
     }
 
     fn gcToBudget(self: *DiskTier) void {
-        self.gcToBudgetProtecting(null, null);
+        self.gcToBudgetProtecting(null);
     }
 
-    fn gcToBudgetProtecting(self: *DiskTier, skip_a: ?u64, skip_b: ?u64) void {
+    fn gcToBudgetProtecting(self: *DiskTier, skip_id: ?u64) void {
         if (self.max_bytes == 0) return;
         while (self.total_bytes > self.max_bytes) {
-            const lru_idx = self.diskLruCandidateExcluding(skip_a, skip_b) orelse return;
+            const lru_idx = self.diskLruCandidateExcluding(skip_id) orelse return;
             if (self.entries.items.len == 1 and self.entries.items[lru_idx].kind == .kv) return;
             const mb = @as(f64, @floatFromInt(self.entries.items[lru_idx].bytes)) / (1024.0 * 1024.0);
             log.info("  [disk-cache] evicted LRU entry (byte budget; {d:.1} MB)\n", .{mb});
@@ -10575,12 +10584,21 @@ test "DiskTier: tight byte budget keeps previous durable sliding-ring entry when
     tier.max_bytes = old_bytes + (old_bytes / 2);
 
     // Advance ring past chunk 4, pause writer so replacement meta.json stays queued during gcToBudget(),
-    // then expire drainWriterUntil so the queued replacement manifest is fenced.
+    // then append another unrelated entry while still paused, then expire drainWriterUntil so all queued
+    // manifests are fenced. The durable 600-row ring entry must survive both appends.
     try fillCacheSpan(&cache, s, 2, 600, 700, 8, 0.0, .float32, ring);
     try testing.expectEqual(@as(usize, 640), cache.entries[1].base);
     tier.writer.?.setPaused(true);
     defer tier.writer.?.setPaused(false);
     _ = try tier.appendCommit(cache.entries, 700, cache.config, tokens[0..700], false, null, s);
+
+    var other_tokens: [600]u32 = undefined;
+    for (&other_tokens, 0..) |*tok, i| tok.* = @intCast(9000 + i);
+    var other_cache = try KVCache.init(testing.allocator, 2);
+    defer other_cache.deinit();
+    try fillCache(&other_cache, s, 2, 600, 8, 1.0, .float32);
+    _ = try tier.appendCommit(other_cache.entries, 600, other_cache.config, &other_tokens, false, null, s);
+
     const ExpiredClock = struct {
         pub fn nowMs(_: @This()) i64 {
             return 1000;
@@ -10594,6 +10612,7 @@ test "DiskTier: tight byte budget keeps previous durable sliding-ring entry when
     defer reopened.deinit();
     try testing.expectEqual(@as(usize, 1), reopened.entries.items.len);
     try testing.expectEqual(@as(u32, 600), reopened.entries.items[0].kv_len);
+    try testing.expectEqualSlices(u32, tokens[0..600], reopened.entries.items[0].tokens);
     var restored_kv = try KVCache.init(testing.allocator, 2);
     defer restored_kv.deinit();
     try testing.expectEqual(@as(u32, 600), try reopened.restoreInto(&restored_kv, 0, s));
