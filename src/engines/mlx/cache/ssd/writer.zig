@@ -198,9 +198,11 @@ pub const Writer = struct {
             self.files_dropped += 1;
             return false;
         }
+        var waited = false;
         while (self.pending_bytes + self.inflight_bytes + bytes.len > self.permit_bytes and
             (self.queue.items.len > 0 or self.inflight_bytes > 0))
         {
+            waited = true;
             const left = remaining_ms(ctx);
             if (left <= 0) {
                 self.allocator.free(path);
@@ -212,8 +214,8 @@ pub const Writer = struct {
                 .duration = .{ .raw = .fromMilliseconds(@min(left, 50)), .clock = .boot },
             }) catch {};
         }
-        // Recheck under the mutex in case the deadline expired while waiting for capacity.
-        if (remaining_ms(ctx) <= 0) {
+        // Recheck under the mutex if we waited for capacity and the deadline expired meanwhile.
+        if (waited and remaining_ms(ctx) <= 0) {
             self.allocator.free(path);
             self.blob_allocator.free(bytes);
             self.files_dropped += 1;

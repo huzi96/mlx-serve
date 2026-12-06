@@ -2173,12 +2173,25 @@ pub const DiskTier = struct {
         if (ssm_only_idx) |i| return self.appendSsmOnly(i, ssm_checkpoints, dflash_snap, mtp_snap, s);
         // Ring layers go only into the chunks their rings still hold whole: a prefix shorter than the first of them
         // plus the window restores nothing.
+        var superseded_ring_id: ?u64 = null;
         if (ring) |r| if (ring_base > 0) {
             const kept: u32 = if (extend_idx) |i| self.entries.items[i].kv_len / self.chunk_tokens else 0;
             const from = self.ringFromChunk(ring_base, kept, if (extend_idx) |i| ringFromOf(&self.entries.items[i]) else 0);
             if (r.at(from).floor(self.chunk_tokens) >= kv_target) {
                 log.debug("  [disk-cache] skip: the sliding rings hold no restorable prefix\n", .{});
                 return .skipped;
+            }
+            // Extending in place would rewrite the old partial tail chunk without ring tensors
+            // once the ring has advanced past it, breaking the previous durable manifest if this
+            // extension is interrupted before its replacement meta.json commits. Write a fresh
+            // entry instead so the old tail stays intact.
+            if (extend_idx) |i| {
+                const e = &self.entries.items[i];
+                const old_from = ringFromOf(e);
+                if (e.kv_len % self.chunk_tokens != 0 and kept >= old_from and from > kept) {
+                    superseded_ring_id = e.id;
+                    extend_idx = null;
+                }
             }
         };
 
@@ -2410,6 +2423,8 @@ pub const DiskTier = struct {
             try self.writeMeta(new_entry);
             try self.entries.append(self.allocator, new_entry);
             self.total_bytes += new_entry.bytes;
+            // On the sync path meta.json is already durable on disk, so retire the superseded ring entry.
+            if (self.writer == null) if (superseded_ring_id) |sid| if (self.indexOfId(sid)) |idx| self.removeAt(idx);
         }
         self.bytes_persisted += written_bytes;
         self.gcToBudget();
@@ -10430,7 +10445,8 @@ test "DiskTier: an interrupted extension at deadline preserves the previously du
             return 1000;
         }
     };
-    // Extending 600 -> 720 with chunk_tokens=128 writes chunk 4, chunk 5, tokens.bin (3 submits), then meta.json (4th).
+    // Extending 600 -> 720 with chunk_tokens=128 submits chunk 4, chunk 5, tokens.bin (3 submits), then meta.json (4th).
+    const before_ext = tier.writer.?.filesWritten();
     var cd: Countdown = .{ .allow = 3 };
     tier.submit_deadline = .{ .ctx = &cd, .remaining_ms = &Countdown.remaining };
     defer tier.submit_deadline = null;
@@ -10439,6 +10455,11 @@ test "DiskTier: an interrupted extension at deadline preserves the previously du
         tier.appendCommit(cache.entries, 720, cache.config, tokens[0..720], false, null, s),
     );
     tier.drainWriter();
+    // Prove both replacement chunks + tokens.bin actually landed before meta.json was rejected.
+    try testing.expectEqual(@as(u64, 3), tier.writer.?.filesWritten() - before_ext);
+    const c5_path = try std.fmt.allocPrint(testing.allocator, "{s}/fp-ext-deadline/e1/c000005.safetensors", .{base});
+    defer testing.allocator.free(c5_path);
+    try testing.expect(fileSize(io, c5_path) != null);
 
     var reopened = try DiskTier.init(testing.allocator, io, base, "fp-ext-deadline", 0, 128);
     defer reopened.deinit();
@@ -10446,6 +10467,64 @@ test "DiskTier: an interrupted extension at deadline preserves the previously du
     try testing.expectEqual(@as(u32, 600), reopened.entries.items[0].kv_len);
     try testing.expectEqual(@as(usize, 600), reopened.entries.items[0].tokens.len);
     try testing.expectEqualSlices(u32, tokens[0..600], reopened.entries.items[0].tokens);
+    var restored_kv = try KVCache.init(testing.allocator, 2);
+    defer restored_kv.deinit();
+    try testing.expectEqual(@as(u32, 600), try reopened.restoreInto(&restored_kv, 0, s));
+}
+
+test "DiskTier: an interrupted sliding-ring extension preserves the previous partial tail and restores all rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var tokens: [700]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(900 + i);
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+
+    const ring: TestRing = .{ .layer = 1, .window = 8, .keep = 24 };
+    try fillCacheSpan(&cache, s, 2, 0, 600, 8, 0.0, .float32, ring);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-ring-ext-deadline", 0, 128);
+    tier.enableBackgroundWriter();
+    defer tier.deinit();
+    _ = try tier.appendCommit(cache.entries, 600, cache.config, tokens[0..600], false, null, s);
+    tier.drainWriter();
+    try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+
+    // Advance to 700 tokens so layer 1's ring drops past chunk 4 (base == 640).
+    try fillCacheSpan(&cache, s, 2, 600, 700, 8, 0.0, .float32, ring);
+    try testing.expectEqual(@as(usize, 640), cache.entries[1].base);
+
+    // Fresh entry writes 6 chunks + tokens.bin (7 submits), then meta.json (8th) hits the deadline.
+    const Countdown = struct {
+        allow: u32,
+        fn remaining(raw: ?*anyopaque) i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.allow == 0) return 0;
+            self.allow -= 1;
+            return 1000;
+        }
+    };
+    const before_ext = tier.writer.?.filesWritten();
+    var cd: Countdown = .{ .allow = 7 };
+    tier.submit_deadline = .{ .ctx = &cd, .remaining_ms = &Countdown.remaining };
+    defer tier.submit_deadline = null;
+    try testing.expectError(
+        error.WriteDeadlineExceeded,
+        tier.appendCommit(cache.entries, 700, cache.config, tokens[0..700], false, null, s),
+    );
+    tier.drainWriter();
+    try testing.expectEqual(@as(u64, 7), tier.writer.?.filesWritten() - before_ext);
+
+    var reopened = try DiskTier.init(testing.allocator, io, base, "fp-ring-ext-deadline", 0, 128);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(usize, 1), reopened.entries.items.len);
+    try testing.expectEqual(@as(u32, 600), reopened.entries.items[0].kv_len);
     var restored_kv = try KVCache.init(testing.allocator, 2);
     defer restored_kv.deinit();
     try testing.expectEqual(@as(u32, 600), try reopened.restoreInto(&restored_kv, 0, s));
