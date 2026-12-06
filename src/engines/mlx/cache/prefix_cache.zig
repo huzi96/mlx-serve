@@ -633,7 +633,7 @@ pub fn unloadPersistAdmitted(
     deadline: anytype,
     admit: ?StagingAdmit,
 ) ShutdownTally {
-    if (!hc.diskOwed()) return .{};
+    if (!hc.diskOwed() and hc.stagedHostBytes() == 0) return .{};
     return persistTargets(&.{.{ .hc = hc, .s = s }}, clock, deadline, .unload, admit);
 }
 
@@ -15401,4 +15401,33 @@ test "HotPrefixCache: native unloadPersist cuts off promptly when SIGTERM arrive
     try testing.expectEqual(@as(u64, 0), t.failures);
     try testing.expect(sd.load(.acquire) == -1);
     try testing.expect(t.left_deadline > 0);
+}
+
+test "HotPrefixCache: unloadPersist drains already-staged native writer backlog under deadline when diskOwed is false" {
+    const io = std.testing.io;
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-unload-staged", 0, 128);
+    hc.disk.?.enableBackgroundWriter();
+    defer hc.deinit();
+
+    // Writer holds an already-staged blob while no new slice is owed (`diskOwed() == false`).
+    const w = hc.disk.?.writer.?;
+    w.setPaused(true);
+    defer w.setPaused(false);
+    const staged_path = try std.fmt.allocPrint(testing.allocator, "{s}/staged.bin", .{hc.disk.?.root});
+    w.submit(staged_path, try hc.disk.?.blob_allocator.dupe(u8, "queued"));
+    try testing.expect(!hc.diskOwed());
+    try testing.expect(hc.stagedHostBytes() > 0);
+
+    var now: i64 = 100;
+    const t = unloadPersist(&hc, cpu, TestStepClock{ .now = &now, .step = 0 }, 50);
+    try testing.expect(t.dropped_bytes > 0);
+    try testing.expectEqual(@as(u64, 0), hc.stagedHostBytes());
 }

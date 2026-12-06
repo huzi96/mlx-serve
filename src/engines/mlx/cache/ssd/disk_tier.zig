@@ -4091,7 +4091,9 @@ pub const DiskTier = struct {
             const cp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, id, valid_chunks }) catch return null;
             defer self.allocator.free(cp);
             const have = fileSize(self.io, cp) orelse break;
-            if (have != @as(u64, @intCast(want_v.integer))) break;
+            const want = @as(u64, @intCast(want_v.integer));
+            const is_partial_tail = (valid_chunks + 1 == n_chunks) and (kv_len % chunk_tokens != 0);
+            if (have < want or (!is_partial_tail and have != want)) break;
         }
         if (valid_chunks < n_chunks) {
             const salvaged = valid_chunks * chunk_tokens;
@@ -7630,15 +7632,16 @@ test "DiskTier: SSD-first stages the flush off-thread and indexes LAST" {
         paths.deinit(testing.allocator);
     }
     try tier.writer.?.stagedPaths(&paths, testing.allocator);
-    try testing.expectEqual(@as(usize, 6), paths.items.len); // 5 chunks + meta
-    for (paths.items[0 .. paths.items.len - 1]) |p| {
+    try testing.expectEqual(@as(usize, 7), paths.items.len); // 5 chunks + tokens.bin + meta.json
+    for (paths.items[0 .. paths.items.len - 2]) |p| {
         try testing.expect(std.mem.indexOf(u8, p, "/c0000") != null);
     }
+    try testing.expect(std.mem.endsWith(u8, paths.items[paths.items.len - 2], "/tokens.bin"));
     try testing.expect(std.mem.endsWith(u8, paths.items[paths.items.len - 1], "/meta.json"));
 
     tier.writer.?.setPaused(false);
     tier.drainWriter();
-    try testing.expectEqual(@as(u64, 6), tier.writer.?.filesWritten());
+    try testing.expectEqual(@as(u64, 7), tier.writer.?.filesWritten());
 
     // The staged bytes are a real safetensors image: a fresh tier restores it.
     var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-ssd-writer", 0, 128);
@@ -7719,10 +7722,12 @@ test "DiskTier: SSD-first write-through extends without rewriting a persisted ch
         try testing.expect(std.mem.indexOf(u8, p, "/c000000.") == null);
         try testing.expect(std.mem.indexOf(u8, p, "/c000004.") == null);
     }
-    try testing.expect(staged.items.len <= 2); // the new chunk + meta.json
+    try testing.expectEqual(@as(usize, 3), staged.items.len); // the new chunk + tokens.bin + meta.json
+    try testing.expect(std.mem.endsWith(u8, staged.items[staged.items.len - 2], "/tokens.bin"));
+    try testing.expect(std.mem.endsWith(u8, staged.items[staged.items.len - 1], "/meta.json"));
     tier.writer.?.setPaused(false);
     tier.drainWriter();
-    try testing.expect(tier.writer.?.filesWritten() - written_after_first <= 2);
+    try testing.expectEqual(@as(u64, 3), tier.writer.?.filesWritten() - written_after_first);
     try testing.expectEqual(@as(usize, 1), tier.entryCount());
     try testing.expectEqual(@as(u32, 768), tier.entries.items[0].kv_len);
 }
@@ -10438,6 +10443,10 @@ test "DiskTier: an interrupted extension at deadline preserves the previously du
     var reopened = try DiskTier.init(testing.allocator, io, base, "fp-ext-deadline", 0, 128);
     defer reopened.deinit();
     try testing.expectEqual(@as(usize, 1), reopened.entries.items.len);
+    try testing.expectEqual(@as(u32, 600), reopened.entries.items[0].kv_len);
     try testing.expectEqual(@as(usize, 600), reopened.entries.items[0].tokens.len);
     try testing.expectEqualSlices(u32, tokens[0..600], reopened.entries.items[0].tokens);
+    var restored_kv = try KVCache.init(testing.allocator, 2);
+    defer restored_kv.deinit();
+    try testing.expectEqual(@as(u32, 600), try reopened.restoreInto(&restored_kv, 0, s));
 }

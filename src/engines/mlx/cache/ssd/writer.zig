@@ -212,6 +212,13 @@ pub const Writer = struct {
                 .duration = .{ .raw = .fromMilliseconds(@min(left, 50)), .clock = .boot },
             }) catch {};
         }
+        // Recheck under the mutex in case the deadline expired while waiting for capacity.
+        if (remaining_ms(ctx) <= 0) {
+            self.allocator.free(path);
+            self.blob_allocator.free(bytes);
+            self.files_dropped += 1;
+            return false;
+        }
         self.queue.append(self.allocator, .{
             .path = path,
             .bytes = bytes,

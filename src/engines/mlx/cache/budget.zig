@@ -342,7 +342,7 @@ pub const UNLOAD_PERSIST_MS: i64 = 45_000;
 /// Inference thread only.
 pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel, unload_deadline_ms: i64) void {
     const hc = entry.prefix_cache orelse return;
-    if (hc.disk == null or !hc.diskOwed()) return;
+    if (hc.disk == null or (!hc.diskOwed() and hc.stagedHostBytes() == 0)) return;
     const xf = entry.transformer orelse return;
     const deadline: prefix_cache_mod.UnloadDeadline = .{
         .unload_deadline_ms = unload_deadline_ms,
