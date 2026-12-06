@@ -498,6 +498,21 @@ pub const DiskTier = struct {
     last_module_cancel: ?ModuleCancellation = null,
     pending_module: ?PendingModuleFile = null,
     module_materialization_bytes: u64 = 0,
+    submit_deadline: ?SubmitDeadline = null,
+
+    /// Active deadline hook for native `Writer.submitWithBudget` calls during shutdown/unload persist.
+    pub const SubmitDeadline = struct {
+        ctx: ?*anyopaque,
+        remaining_ms: *const fn (?*anyopaque) i64,
+    };
+
+    fn submitToWriter(self: *DiskTier, w: *disk_writer.Writer, path: []u8, bytes: []u8) !void {
+        if (self.submit_deadline) |dl| {
+            if (!w.submitWithBudget(path, bytes, dl.ctx, dl.remaining_ms)) return error.WriteDeadlineExceeded;
+            return;
+        }
+        w.submit(path, bytes);
+    }
 
     pub const ModuleRegistration = struct {
         tokens: []const u32,
@@ -2907,7 +2922,7 @@ pub const DiskTier = struct {
                 return err;
             };
             const n = bytes.len;
-            w.submit(path, bytes); // takes both buffers
+            try self.submitToWriter(w, path, bytes); // takes both buffers
             return n;
         }
         defer self.allocator.free(path);
@@ -3308,7 +3323,7 @@ pub const DiskTier = struct {
                 return err;
             };
             const n = bytes.len;
-            w.submit(path, bytes); // takes both buffers
+            try self.submitToWriter(w, path, bytes); // takes both buffers
             return n;
         }
 
@@ -3403,7 +3418,7 @@ pub const DiskTier = struct {
                 return err;
             };
             const n = bytes.len;
-            w.submit(path, bytes);
+            try self.submitToWriter(w, path, bytes);
             return n;
         }
         const tensor_map = mlx.mlx_map_string_to_array_new();
@@ -3777,9 +3792,11 @@ pub const DiskTier = struct {
         // `defer` does not cancel an enclosing `errdefer`, and that was a double free on ENOSPC).
         if (self.writer) |w| {
             // The index rides the same FIFO queue as the chunks, so it is the last file to land.
-            errdefer self.allocator.free(final_path);
-            const bytes = try self.blob_allocator.dupe(u8, buf.items);
-            w.submit(final_path, bytes);
+            const bytes = self.blob_allocator.dupe(u8, buf.items) catch |err| {
+                self.allocator.free(final_path);
+                return err;
+            };
+            try self.submitToWriter(w, final_path, bytes);
             return;
         }
         defer self.allocator.free(final_path);

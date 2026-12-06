@@ -146,50 +146,16 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     persistAtShutdown(sch);
 }
 
-/// Cleanup, vision and embed work, drained on the inference thread. Returns
-/// whether there was any.
-pub fn drainSideQueues(sch: *Scheduler) bool {
-    // 0a. Drain slots queued for cleanup. Conn threads hand finished
-    //     slots here in `complete()` — we own the mlx stream binding,
-    //     so freeing per-slot KVCache + vision_embeddings + ssm_entries
-    //     is safe here even though those slots' arrays might trigger
-    //     real GPU memory release on refcount-zero.
+/// Drain one batch of finished/cancelled slots from `cleanup_queue`. Inference thread only.
+pub fn drainCleanupBatch(sch: *Scheduler) usize {
     var cleanup_batch: [16]*Slot = undefined;
     var cleanup_n: usize = 0;
-    // 0b. Drain any pending vision/embed work. These run synchronously on
-    //     behalf of conn threads waiting in `encodeVision` /
-    //     `computeEmbedding`. Processed here (not concurrently with decode
-    //     ticks) so they share the inference thread's mlx stream cleanly.
-    var vision_batch: [4]*VisionEncodeRequest = undefined;
-    var vision_n: usize = 0;
-    var embed_batch: [4]*EmbedRequest = undefined;
-    var embed_n: usize = 0;
-    var export_batch: [4]*CacheExportRequest = undefined;
-    var export_n: usize = 0;
-    var import_batch: [4]*CacheImportRequest = undefined;
-    var import_n: usize = 0;
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
         while (cleanup_n < cleanup_batch.len and sch.cleanup_queue.items.len > 0) {
             cleanup_batch[cleanup_n] = sch.cleanup_queue.orderedRemove(0);
             cleanup_n += 1;
-        }
-        while (vision_n < vision_batch.len and sch.vision_queue.items.len > 0) {
-            vision_batch[vision_n] = sch.vision_queue.orderedRemove(0);
-            vision_n += 1;
-        }
-        while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0) {
-            embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
-            embed_n += 1;
-        }
-        while (export_n < export_batch.len and sch.cache_export_queue.items.len > 0) {
-            export_batch[export_n] = sch.cache_export_queue.orderedRemove(0);
-            export_n += 1;
-        }
-        while (import_n < import_batch.len and sch.cache_import_queue.items.len > 0) {
-            import_batch[import_n] = sch.cache_import_queue.orderedRemove(0);
-            import_n += 1;
         }
     }
     for (cleanup_batch[0..cleanup_n]) |s| {
@@ -222,6 +188,50 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         publishHotCacheResidency(sch);
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
         _ = mlx.mlx_clear_cache();
+    }
+    return cleanup_n;
+}
+
+/// Drain every pending slot in `cleanup_queue` without servicing unrelated vision/embed/transfer queues.
+pub fn drainCleanupQueue(sch: *Scheduler) void {
+    while (drainCleanupBatch(sch) > 0) {}
+}
+
+/// Cleanup, vision and embed work, drained on the inference thread. Returns
+/// whether there was any.
+pub fn drainSideQueues(sch: *Scheduler) bool {
+    const cleanup_n = drainCleanupBatch(sch);
+    // 0b. Drain any pending vision/embed work. These run synchronously on
+    //     behalf of conn threads waiting in `encodeVision` /
+    //     `computeEmbedding`. Processed here (not concurrently with decode
+    //     ticks) so they share the inference thread's mlx stream cleanly.
+    var vision_batch: [4]*VisionEncodeRequest = undefined;
+    var vision_n: usize = 0;
+    var embed_batch: [4]*EmbedRequest = undefined;
+    var embed_n: usize = 0;
+    var export_batch: [4]*CacheExportRequest = undefined;
+    var export_n: usize = 0;
+    var import_batch: [4]*CacheImportRequest = undefined;
+    var import_n: usize = 0;
+    {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        while (vision_n < vision_batch.len and sch.vision_queue.items.len > 0) {
+            vision_batch[vision_n] = sch.vision_queue.orderedRemove(0);
+            vision_n += 1;
+        }
+        while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0) {
+            embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
+            embed_n += 1;
+        }
+        while (export_n < export_batch.len and sch.cache_export_queue.items.len > 0) {
+            export_batch[export_n] = sch.cache_export_queue.orderedRemove(0);
+            export_n += 1;
+        }
+        while (import_n < import_batch.len and sch.cache_import_queue.items.len > 0) {
+            import_batch[import_n] = sch.cache_import_queue.orderedRemove(0);
+            import_n += 1;
+        }
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);

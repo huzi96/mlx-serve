@@ -10,7 +10,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const aneWanted = @import("../../../host/engines/served.zig").aneWanted;
 const engines_load = @import("engine_load.zig");
 const budget_mod = @import("../cache/budget.zig");
-const drainSideQueues = @import("loop.zig").drainSideQueues;
+const drainCleanupQueue = @import("loop.zig").drainCleanupQueue;
 const moveHotCacheViewOff = scheduler_mod.moveHotCacheViewOff;
 const persistForUnload = budget_mod.persistForUnload;
 const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
@@ -47,8 +47,8 @@ pub fn logWiredPolicy(r: mlx.WiredPolicyResult) void {
 fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     if (victims.len == 0) return;
     // Drain any decode-cancelled slots still in cleanup_queue before persisting or freeing
-    // each victim's prefix cache (they may still hold checkouts or uncommitted turns).
-    while (drainSideQueues(sch)) {}
+    // each victim's prefix cache (without servicing unrelated vision/embed/transfer queues).
+    drainCleanupQueue(sch);
     const unload_deadline_ms = io_util.nowMsMonotonic(sch.io) + budget_mod.UNLOAD_PERSIST_MS;
     for (victims) |victim| {
         const victim_bytes = victim.bytes_resident; // unloadResident zeroes it
@@ -214,7 +214,7 @@ pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
         entry.id,
         @as(f64, @floatFromInt(bytes)) / 1_073_741_824.0,
     });
-    while (drainSideQueues(sch)) {}
+    drainCleanupQueue(sch);
     moveHotCacheViewOff(sch, entry);
     warm_requests.forget(sch, entry);
     persistForUnload(sch, entry, io_util.nowMsMonotonic(sch.io) + budget_mod.UNLOAD_PERSIST_MS);
@@ -391,7 +391,13 @@ test "unloadEntry persists a quiet-window SSD entry before freeing the model, an
         sch.digest_residency = 0;
         sch.shutdown_deadline_ms = .init(arm.sd);
 
+        // An unrelated request queued for another model must stay queued during unload.
+        var unrelated_vision: @import("../../../host/gpu_thread/requests.zig").VisionEncodeRequest = undefined;
+        try sch.vision_queue.append(testing.allocator, &unrelated_vision);
+        defer sch.vision_queue.deinit(testing.allocator);
+
         unloadEntry(&sch, entry);
+        try testing.expectEqual(@as(usize, 1), sch.vision_queue.items.len);
         try testing.expect(entry.prefix_cache == null);
         try testing.expect(entry.transformer == null);
         try testing.expectEqual(@as(@TypeOf(entry.state), .unloaded), entry.state);

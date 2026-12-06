@@ -337,7 +337,8 @@ pub const UNLOAD_PERSIST_MS: i64 = 45_000;
 
 /// Flush `entry`'s owed prefix-cache entries to its SSD tier before `unloadResident()` frees RAM,
 /// so idle eviction / model switches shorter than the 60 s quiet window still preserve warm reuse.
-/// Re-reads `sch.shutdown_deadline_ms` dynamically so a mid-unload SIGTERM cuts off promptly.
+/// Re-reads `sch.shutdown_deadline_ms` dynamically so a mid-unload SIGTERM cuts off promptly, and
+/// checks module staging headroom so memory-pressure eviction does not allocate past free RAM.
 /// Inference thread only.
 pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel, unload_deadline_ms: i64) void {
     const hc = entry.prefix_cache orelse return;
@@ -347,8 +348,24 @@ pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel, unload_deadline_ms
         .unload_deadline_ms = unload_deadline_ms,
         .shutdown_deadline = &sch.shutdown_deadline_ms,
     };
+    const UnloadStaging = struct {
+        sch: *Scheduler,
+        cfg: *const model_mod.ModelConfig,
+
+        fn check(ctx: ?*anyopaque, cache: *prefix_cache_mod.HotPrefixCache) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const need = cache.nextUnloadModuleStagingBytes();
+            if (need == 0) return true;
+            return need <= @import("../admission/prefill_chunk.zig").prefillHeadroomNow(self.cfg, stagedHostBytes(self.sch));
+        }
+    };
+    var staging: UnloadStaging = undefined;
+    const admit: ?prefix_cache_mod.StagingAdmit = if (entry.config) |cfg| blk: {
+        staging = .{ .sch = sch, .cfg = cfg };
+        break :blk .{ .ctx = &staging, .check = &UnloadStaging.check };
+    } else null;
     const sw = io_util.Stopwatch.init(sch.io);
-    const t = prefix_cache_mod.unloadPersist(hc, xf.s, io_util.MonotonicClock{ .io = sch.io }, deadline);
+    const t = prefix_cache_mod.unloadPersistAdmitted(hc, xf.s, io_util.MonotonicClock{ .io = sch.io }, deadline, admit);
     const mb = 1024.0 * 1024.0;
     log.info("[disk-cache] unload persist (id={s}): {d} written ({d:.1} MB), {d} left (deadline), {d} left (store declined), {d} failures, {d:.1} MB dropped at the deadline, {d:.1} s\n", .{
         entry.id,

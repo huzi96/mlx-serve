@@ -166,6 +166,61 @@ pub const Writer = struct {
         self.work.signal(self.io);
     }
 
+    /// Like `submit`, but polls `remaining_ms(ctx)` while waiting for the byte permit so a
+    /// tighter SIGTERM/unload deadline cuts off promptly. Always takes ownership of `path` and
+    /// `bytes` (freeing both when returning `false`).
+    pub fn submitWithBudget(
+        self: *Writer,
+        path: []u8,
+        bytes: []u8,
+        ctx: ?*anyopaque,
+        remaining_ms: *const fn (?*anyopaque) i64,
+    ) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.running or self.deinited) {
+            self.allocator.free(path);
+            self.blob_allocator.free(bytes);
+            self.files_dropped += 1;
+            return false;
+        }
+        if (self.injectedLocked(path, .submit)) {
+            log.warn("  [disk-cache] background write failed: {s} ({s})\n", .{ "InjectedSubmitFailure", path });
+            self.noteFailureLocked(path, "InjectedSubmitFailure");
+            self.allocator.free(path);
+            self.blob_allocator.free(bytes);
+            self.files_dropped += 1;
+            return false;
+        }
+        while (self.pending_bytes + self.inflight_bytes + bytes.len > self.permit_bytes and
+            (self.queue.items.len > 0 or self.inflight_bytes > 0))
+        {
+            const left = remaining_ms(ctx);
+            if (left <= 0) {
+                self.allocator.free(path);
+                self.blob_allocator.free(bytes);
+                self.files_dropped += 1;
+                return false;
+            }
+            self.done.waitTimeout(self.io, &self.mutex, .{
+                .duration = .{ .raw = .fromMilliseconds(@min(left, 50)), .clock = .boot },
+            }) catch {};
+        }
+        self.queue.append(self.allocator, .{
+            .path = path,
+            .bytes = bytes,
+            .epoch = self.epoch,
+        }) catch {
+            self.allocator.free(path);
+            self.blob_allocator.free(bytes);
+            self.files_dropped += 1;
+            return false;
+        };
+        self.pending_bytes += bytes.len;
+        self.work.signal(self.io);
+        return true;
+    }
+
     /// Stage without waiting for the byte permit. Only `accepted` transfers both buffers;
     /// `busy` and errors leave them with the caller and the queue unchanged.
     pub fn trySubmit(self: *Writer, path: []u8, bytes: []u8) !SubmitResult {
